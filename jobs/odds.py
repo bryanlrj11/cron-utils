@@ -67,6 +67,17 @@ WATCH_MAX_RUNTIME = timedelta(hours=5, minutes=40)  # inside the workflow's time
 # A watcher with nothing nearer than this exits, so hand-overs cannot spin while idle.
 CHAIN_HORIZON = timedelta(hours=8)
 
+# The app repo's late refresh re-prices every line near tip-off, but its own cron starts
+# five to seven hours late. The watcher is up before every tip-off anyway, so it starts
+# the refresh when a game is this near (the refresh takes about ten minutes)...
+REFRESH_LEAD = timedelta(minutes=75)
+REFRESH_MIN_LEAD = timedelta(minutes=20)
+# ...at most once per wave of tip-offs: a refresh prices every game not yet started.
+REFRESH_SPACING = timedelta(minutes=90)
+REFRESH_RETRY_AFTER = timedelta(minutes=5)  # after a failed GitHub call
+APP_REPOSITORY = "bryanlrj11/advanced-nba-analytics-project"
+REFRESH_WORKFLOW = "late-refresh.yml"
+
 
 def markets_for(kind: str) -> list[str]:
     """Markets requested for a snapshot kind; only close runs add the two-sided mains."""
@@ -210,8 +221,68 @@ def final_snapshot_due(stored: tuple[datetime, int] | None, commence: datetime,
             and commence - fetched_at > FINAL_RETRY_LEAD)
 
 
+def refresh_due(pending: list[dict], now: datetime, last_refresh_at: datetime | None) -> bool:
+    """Whether a game is near enough to tip for the app's late refresh to start now.
+
+    Args:
+        pending: Events that have not tipped off yet.
+        now: Current time.
+        last_refresh_at: When the latest late refresh was started, or None.
+    """
+    if last_refresh_at is not None and now - last_refresh_at < REFRESH_SPACING:
+        return False
+    return any(REFRESH_MIN_LEAD <= _parse(e["commence_time"]) - now <= REFRESH_LEAD
+               for e in pending)
+
+
+class LateRefreshTrigger:
+    """Starts the app repo's late refresh before each wave of tip-offs.
+
+    The latest late-refresh run is read from GitHub before dispatching, so a scheduled
+    run, a watcher's successor or a manual dispatch is never doubled up.
+    """
+
+    def __init__(self, token: str, get=requests.get, post=requests.post):
+        self._headers = {"Authorization": f"Bearer {token}",
+                         "Accept": "application/vnd.github+json"}
+        self._url = (f"https://api.github.com/repos/{APP_REPOSITORY}"
+                     f"/actions/workflows/{REFRESH_WORKFLOW}")
+        self._get, self._post = get, post
+        self._last_refresh_at: datetime | None = None
+        self._next_attempt_at: datetime | None = None
+
+    def __call__(self, pending: list[dict], now: datetime) -> bool:
+        """Dispatch the refresh when one is due; returns True when it was dispatched.
+
+        Never raises: a failed GitHub call is retried after REFRESH_RETRY_AFTER, and the
+        app's own cron remains the fallback.
+        """
+        if self._next_attempt_at is not None and now < self._next_attempt_at:
+            return False
+        if not refresh_due(pending, now, self._last_refresh_at):
+            return False
+        try:
+            response = self._get(f"{self._url}/runs", headers=self._headers,
+                                 params={"per_page": 1}, timeout=30)
+            response.raise_for_status()
+            runs = response.json().get("workflow_runs", [])
+            if runs:
+                self._last_refresh_at = _parse(runs[0]["created_at"])
+            if not refresh_due(pending, now, self._last_refresh_at):
+                return False
+            self._post(f"{self._url}/dispatches", headers=self._headers,
+                       json={"ref": "main"}, timeout=30).raise_for_status()
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            print(f"late refresh: GitHub call failed ({exc}); retrying later", file=sys.stderr)
+            self._next_attempt_at = now + REFRESH_RETRY_AFTER
+            return False
+        self._last_refresh_at = now
+        print("late refresh: dispatched in the app repo")
+        return True
+
+
 def watch_close(list_events, load_stored, snapshot, clock=lambda: datetime.now(timezone.utc),
-                sleep=time.sleep, on_budget_used=None) -> int:
+                sleep=time.sleep, on_budget_used=None, before_tipoffs=None) -> int:
     """Take each upcoming game's closing snapshot just before tip, then return.
 
     Args:
@@ -222,6 +293,8 @@ def watch_close(list_events, load_stored, snapshot, clock=lambda: datetime.now(t
         sleep: Sleeps for a number of seconds; replaceable in tests.
         on_budget_used: Called with the latest event list when the runtime budget runs out
             before the games are done; the caller uses it to start a successor.
+        before_tipoffs: Called on every poll with (events not yet started, now); the
+            caller uses it to start the app's late refresh.
 
     Returns:
         The number of snapshots saved.
@@ -240,6 +313,8 @@ def watch_close(list_events, load_stored, snapshot, clock=lambda: datetime.now(t
         if not pending:
             print("close-watch: no upcoming games left in this run's reach")
             return saved
+        if before_tipoffs is not None:
+            before_tipoffs(pending, now)
         stored = load_stored()
         for event in pending:
             if final_snapshot_due(stored.get(event["id"]), _parse(event["commence_time"]), now):
@@ -308,9 +383,13 @@ def run_close_watch() -> int:
             conn.commit()
             return {r[0]: (r[1], r[2]) for r in rows}
 
+        refresh_token = os.environ.get("APP_DISPATCH_TOKEN")
+        if not refresh_token:
+            print("close-watch: no APP_DISPATCH_TOKEN; the late refresh keeps its own cron")
         return watch_close(
             list_events, load_stored, lambda event: _snapshot_event(conn, pool, "close", event),
             on_budget_used=lambda events: dispatch_successor(events, datetime.now(timezone.utc)),
+            before_tipoffs=LateRefreshTrigger(refresh_token) if refresh_token else None,
         )
 
 

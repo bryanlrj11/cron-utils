@@ -202,3 +202,78 @@ def test_an_idle_watcher_exits_without_handing_over_when_the_next_game_is_far_of
     assert saved == 0
     assert reported == []
     assert harness.now == START
+
+
+def _events(*tips):
+    return [{"id": f"e{i}", "commence_time": tip.isoformat()} for i, tip in enumerate(tips)]
+
+
+@pytest.mark.parametrize(("minutes_to_tip", "due"), [(90, False), (75, True), (30, True), (15, False)])
+def test_refresh_is_due_only_inside_the_lead_window(minutes_to_tip, due):
+    assert odds.refresh_due(_events(tip_in(minutes=minutes_to_tip)), START, None) is due
+
+
+def test_refresh_is_not_due_again_within_the_spacing_of_the_last_one():
+    pending = _events(tip_in(minutes=60))
+
+    assert odds.refresh_due(pending, START, START - timedelta(minutes=30)) is False
+    assert odds.refresh_due(pending, START, START - timedelta(hours=2)) is True
+
+
+class FakeGitHub:
+    def __init__(self, last_run_at=None, fail=False):
+        self.last_run_at, self.fail = last_run_at, fail
+        self.gets, self.posts = 0, 0
+
+    def get(self, url, **kwargs):
+        self.gets += 1
+        if self.fail:
+            raise odds.requests.ConnectionError("down")
+        runs = [{"created_at": self.last_run_at.isoformat()}] if self.last_run_at else []
+        response = type("R", (), {"raise_for_status": lambda s: None, "json": lambda s: {"workflow_runs": runs}})
+        return response()
+
+    def post(self, url, **kwargs):
+        self.posts += 1
+        assert url.endswith("/late-refresh.yml/dispatches")
+        return type("R", (), {"raise_for_status": lambda s: None})()
+
+
+def test_trigger_dispatches_once_per_wave():
+    github = FakeGitHub()
+    trigger = odds.LateRefreshTrigger("token", get=github.get, post=github.post)
+    pending = _events(tip_in(minutes=60), tip_in(minutes=90))
+
+    assert trigger(pending, START) is True
+    assert trigger(pending, START + timedelta(minutes=10)) is False
+    assert github.posts == 1 and github.gets == 1
+
+
+def test_trigger_skips_when_github_already_has_a_recent_refresh():
+    github = FakeGitHub(last_run_at=START - timedelta(minutes=20))
+    trigger = odds.LateRefreshTrigger("token", get=github.get, post=github.post)
+
+    assert trigger(_events(tip_in(minutes=60)), START) is False
+    assert github.posts == 0
+
+
+def test_trigger_swallows_github_failures_and_waits_before_retrying():
+    github = FakeGitHub(fail=True)
+    trigger = odds.LateRefreshTrigger("token", get=github.get, post=github.post)
+    pending = _events(tip_in(minutes=60))
+
+    assert trigger(pending, START) is False
+    assert trigger(pending, START + timedelta(minutes=1)) is False
+    assert github.gets == 1
+
+
+def test_the_watch_reports_unstarted_games_on_every_poll():
+    harness = Harness({"a": tip_in(minutes=30)})
+    calls = []
+
+    odds.watch_close(harness.list_events, lambda: dict(harness.stored), harness.snapshot,
+                     clock=lambda: harness.now, sleep=harness.sleep,
+                     before_tipoffs=lambda pending, now: calls.append((len(pending), now)))
+
+    assert calls and all(count == 1 for count, _ in calls)
+    assert calls[-1][1] < tip_in(minutes=30)
