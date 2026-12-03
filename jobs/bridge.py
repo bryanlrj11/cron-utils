@@ -569,12 +569,23 @@ SCHEDULE_LOOKAHEAD_DAYS = 7
 FINAL_GAME_STATUS = 3
 
 
+def _teams_decided(game: dict) -> bool:
+    """True once both sides of a scheduled game are known (a TBD side has team id 0)."""
+    return all(
+        str(game.get(side, {}).get("teamId") or "0") != "0"
+        for side in ("homeTeam", "awayTeam")
+    )
+
+
 def upsert_scheduled_games(conn, games: list[dict], season: str, today: date, commit: bool) -> int:
     """Insert not-yet-final games from today onward so the app can see tonight's slate.
 
     Box scores only exist after tip-off, so bridging them alone leaves ``games``
     without any upcoming fixture and the daily inference job finds no players.
     A game already marked final is left alone; a rescheduled one gets its new date.
+    A game whose teams are not decided yet (NBA Cup knockouts, play-in, playoffs
+    list them with team id 0) is skipped until they are: team id 0 is not in
+    ``teams``, and the failed insert used to stop the bridge before any box score.
     """
     horizon = today + timedelta(days=SCHEDULE_LOOKAHEAD_DAYS)
     upcoming = [
@@ -582,6 +593,7 @@ def upsert_scheduled_games(conn, games: list[dict], season: str, today: date, co
         if g["gameId"][:3] in GAME_TYPE_LABEL
         and g.get("gameStatus") != FINAL_GAME_STATUS
         and today <= date.fromisoformat(g["gameDateEst"][:10]) <= horizon
+        and _teams_decided(g)
     ]
     if commit:
         with conn.cursor() as cur:
